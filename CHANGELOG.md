@@ -2,6 +2,9 @@
 
 ## 0.2.1
 
+Confirmed working end to end on a PS5 on firmware 13.40 with a real Hue
+bridge: on-console setup, screen capture and streaming.
+
 - Fix: on-console setup could not find or pair with the bridge if its replies
   arrive in chunks (`Transfer-Encoding: chunked`); the HTTP client now
   decodes them.

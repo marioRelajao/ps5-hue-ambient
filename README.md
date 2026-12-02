@@ -13,13 +13,12 @@ PS5 encoder ──IDR pictures──▶ H.264 decode ──▶ colour per light 
                      Hue bridge ◀── HueStream v2 over DTLS-PSK, 50 packets/s
 ```
 
-> **Status: experimental.** The Hue side (DTLS streaming from the console to
-> a real bridge) has been confirmed on a PS5 on firmware 13.40 with the test
-> payload. **Screen capture has not been confirmed on real hardware yet.** It
-> reuses [Glint](https://github.com/MiladRTX/Glint)'s encoder backend
-> unchanged, which its author has tested on firmware 13.60 and a user on
-> 12.40. Everything else is tested end to end on Linux (see
-> [What has been tested](#what-has-been-tested)). Reports welcome.
+> **Status: working on firmware 13.40, early days.** Version 0.2.1 has run
+> end to end on a PS5 on firmware 13.40 with a real Hue bridge (8 lights):
+> on-console setup, screen capture and streaming. Capture reuses
+> [Glint](https://github.com/MiladRTX/Glint)'s encoder backend unchanged,
+> which its author has tested on 13.60 and a user on 12.40. Other firmware is
+> untested. Reports welcome, with both log files attached.
 
 ## Quick start
 
@@ -221,9 +220,16 @@ The whole suite also ran clean with the payload built under AddressSanitizer
 and UBSan (leak checking on), and the JSON reader survived every truncation
 and 200,000 randomly corrupted inputs under the same sanitizers.
 
-**On real hardware:** version 0.1.0's test payload streamed to a real Hue
-bridge from a PS5 on firmware 13.40 (pairing done from a PC). **Not yet
-tested on hardware:** screen capture, and the on-console setup of 0.2.x.
+**On real hardware (PS5, firmware 13.40, Hue bridge with 8 lights in the
+entertainment area, mesh Wi-Fi network on a /22):**
+
+- Setup on the console found the bridge in 1.8 s (skipping the router, which
+  also answers on port 443), paired after the link button press, and picked
+  the area.
+- Capture: 1920×1080 at 60 Hz, 12 IDR pictures a second decoded with none
+  dropped over more than a minute; 8–16 ms per decode (FFmpeg built without
+  its x86 assembly), about 18% of one CPU core.
+- Streaming: 50 packets a second over DTLS to the bridge.
 
 ## Layout
 
