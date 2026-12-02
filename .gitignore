@@ -1,0 +1,7 @@
+deps/
+build/
+build-host/
+dist/
+prebuilt/
+config.ini
+*.tmp

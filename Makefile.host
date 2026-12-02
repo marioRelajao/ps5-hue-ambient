@@ -1,0 +1,59 @@
+# Linux build of the same program plus the test harness.
+#
+#   make -f Makefile.host deps    # once: mbedTLS + FFmpeg for the host
+#   make -f Makefile.host         # build-host/hue-ambient, mock bridge, fake console
+#   make -f Makefile.host check   # end-to-end tests (needs python3, openssl, ffmpeg+libx264)
+
+DEPS := deps/host
+OUT  := build-host
+
+CC ?= cc
+# The host mbedTLS is built with the server parts for the mock bridge
+# (scripts/build-mbedtls.sh host). Every object that includes mbedTLS
+# headers must see the same config, or the struct layouts disagree.
+COMMON := -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter \
+          -DMBEDTLS_CONFIG_FILE=\"mbedtls_config_hue.h\" -DHUE_MBEDTLS_WITH_SERVER \
+          -Isrc -I$(DEPS)/include
+LIBS_TLS := -L$(DEPS)/lib -lmbedtls_hue
+LIBS_AV  := -L$(DEPS)/lib -lavcodec -lavutil
+
+CORE := src/config.c src/log.c src/zones.c src/hfr.c src/tls_common.c src/hue_rest.c src/setup.c src/json.c \
+        src/hue_dtls.c src/huestream.c src/capture_common.c src/capture_test.c
+
+all: $(OUT)/hue-ambient $(OUT)/mock_dtls_bridge $(OUT)/hue-ambient-fakeconsole
+
+deps: $(DEPS)/lib/libmbedtls_hue.a $(DEPS)/lib/libavcodec.a
+
+$(DEPS)/lib/libmbedtls_hue.a:
+	scripts/build-mbedtls.sh host
+
+$(DEPS)/lib/libavcodec.a:
+	scripts/build-ffmpeg.sh host
+
+# The program, with the test and file capture backends.
+$(OUT)/hue-ambient: src/main.c $(CORE) src/capture_file.c src/h264dec.c $(wildcard src/*.h)
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -DHA_HAVE_DECODER -o $@ src/main.c $(CORE) src/capture_file.c src/h264dec.c \
+	    $(LIBS_AV) $(LIBS_TLS) -lpthread -lm
+
+# The console code path on Linux: capture_glint.c (the shim around Glint's
+# backend) with a fake Glint backend that plays an H.264 file the way the
+# console encoder delivers frames, and answers keyframe requests.
+$(OUT)/hue-ambient-fakeconsole: src/main.c $(CORE) src/capture_glint.c src/h264dec.c \
+                                tests/fake_glint_backend.c $(wildcard src/*.h)
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -DHA_HAVE_DECODER -DHA_HAVE_GLINT -Ithird_party/glint -o $@ \
+	    src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c tests/fake_glint_backend.c \
+	    $(LIBS_AV) $(LIBS_TLS) -lpthread -lm
+
+$(OUT)/mock_dtls_bridge: tests/mock_dtls_bridge.c src/tls_common.c src/log.c src/config.c
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -o $@ $^ $(LIBS_TLS) -lpthread
+
+check: all
+	tests/run_e2e.sh
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all deps check clean
