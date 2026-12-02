@@ -164,9 +164,13 @@ for n in real fake; do
   openssl ecparam -name prime256v1 -genkey -noout -out "$W/$n.key" 2>/dev/null
   openssl req -new -x509 -key "$W/$n.key" -out "$W/$n.crt" -days 2 -subj "/CN=$n" 2>/dev/null
 done
+# The real one answers with chunked bodies; 127.0.0.2 is a router-like
+# device that answers HTTPS but is not a bridge.
 python3 "$ROOT/tests/mock_rest_bridge.py" --host 127.0.0.3 --port $PORT2 --cert "$W/real.crt" --key "$W/real.key" \
     --app-key "$APP_KEY" --client-key "$CLIENT_KEY" --area-id "$AREA" --bridge-id 001788FFFE33AA33 \
-    --log "$W/real.log" > /dev/null &
+    --chunked --log "$W/real.log" > /dev/null &
+python3 "$ROOT/tests/mock_rest_bridge.py" --host 127.0.0.2 --port $PORT2 --cert "$W/fake.crt" --key "$W/fake.key" \
+    --app-key x --client-key x --area-id x --not-bridge --log "$W/router.log" > /dev/null &
 sleep 1
 
 run_custom() {  # name ini seconds
@@ -191,6 +195,8 @@ capture = test
 EOF
 run_custom fresh "$W/fresh.ini" 9
 grep -q "found the Hue bridge at 127.0.0.3" "$W/run.log" || fail "fresh: bridge not found by scanning"
+grep -q "127.0.0.2 answers on port $PORT2 but is not a Hue bridge (HTTP 404" "$W/run.log" \
+  || fail "fresh: the router-like device was not reported"
 grep -q "press the round link button" "$W/run.log" || fail "fresh: no link-button notification"
 grep -q "paired with the Hue bridge" "$W/run.log" || fail "fresh: not paired"
 grep -q 'using entertainment area "TV area" (3 lights)' "$W/run.log" || fail "fresh: area not chosen"
@@ -205,17 +211,33 @@ PIN_SAVED="$(ini_val "$W/fresh.ini" bridge_cert_sha256 | tr -d : | tr A-F a-f)"
   || fail "fresh: saved pin is not the bridge certificate's SHA-256"
 grep -q "^# my own settings$" "$W/fresh.ini" && grep -q "^brightness = 0.8$" "$W/fresh.ini" \
   || fail "fresh: the user's own lines were not kept"
-ok "scanned, waited for the link button, paired, picked the area, saved keys + pin, kept user lines ($(cat "$W/fresh.mock"))"
+ok "scanned past a non-bridge device, read chunked replies, waited for the link button, paired, picked the area, saved keys + pin, kept user lines ($(cat "$W/fresh.mock"))"
+
+echo "== bridge IP given by hand, no scan"
+cat > "$W/manual.ini" <<EOF
+bridge_ip = 127.0.0.3
+rest_port = $PORT2
+dtls_port = $DTLS_PORT
+capture = test
+EOF
+run_custom manual "$W/manual.ini" 7
+! grep -q "discovery: PS5 at" "$W/run.log" || fail "manual: scanned although bridge_ip was given"
+grep -q "found the Hue bridge at 127.0.0.3" "$W/run.log" || fail "manual: address not checked"
+grep -q "paired with the Hue bridge" "$W/run.log" || fail "manual: not paired"
+[ "$(ini_val "$W/manual.ini" bridge_cert_sha256 | tr -d : | tr A-F a-f)" = "$PIN_SAVED" ] \
+  || fail "manual: certificate not pinned"
+[ $MOCK_RC = 0 ] || fail "manual: no packets ($(cat "$W/manual.mock"))"
+ok "used bridge_ip from config.ini, checked and pinned it, paired, streamed"
 
 echo "== bridge got a new IP, impostor on the network"
-python3 "$ROOT/tests/mock_rest_bridge.py" --host 127.0.0.2 --port $PORT2 --cert "$W/fake.crt" --key "$W/fake.key" \
+python3 "$ROOT/tests/mock_rest_bridge.py" --host 127.0.0.1 --port $PORT2 --cert "$W/fake.crt" --key "$W/fake.key" \
     --app-key "$APP_KEY" --client-key "$CLIENT_KEY" --area-id "$AREA" --bridge-id 001788FFFE33AA33 \
     --log "$W/fake.log" > /dev/null &
 sleep 1
 sed 's/^bridge_ip = .*/bridge_ip = 127.0.0.9/' "$W/fresh.ini" > "$W/moved.ini"
 run_custom moved "$W/moved.ini" 7
-grep -q "Hue bridge 001788FFFE33AA33 at 127.0.0.2 (different certificate: not ours, skipped)" "$W/run.log" \
-  || fail "moved: the impostor at 127.0.0.2 was not rejected"
+grep -q "Hue bridge 001788FFFE33AA33 at 127.0.0.1 (different certificate: not ours, skipped)" "$W/run.log" \
+  || fail "moved: the impostor at 127.0.0.1 was not rejected"
 grep -q "your Hue bridge moved to 127.0.0.3" "$W/run.log" || fail "moved: new address not found"
 [ "$(ini_val "$W/moved.ini" bridge_ip)" = 127.0.0.3 ] || fail "moved: new address not saved"
 ! grep -q "^PUT" "$W/fake.log" || fail "moved: talked to the impostor"

@@ -13,7 +13,7 @@ $(error PS5_PAYLOAD_SDK is undefined: point it at the installed ps5-payload-sdk)
 endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
-VERSION  := 0.2.0
+VERSION  := 0.2.1
 PS5_HOST ?= ps5
 PS5_PORT ?= 9021
 
@@ -65,7 +65,7 @@ test-elf: $(TEST_ELF)
 # Release assets: both ELFs without debug info (no build paths inside) + checksums.
 dist: $(ELF) $(TEST_ELF)
 	@mkdir -p dist
-	rm -f dist/*.elf dist/SHA256SUMS
+	rm -f dist/*.elf dist/SHA256SUMS   # keeps dist/RELEASE_NOTES.md
 	$(PS5_PAYLOAD_SDK)/bin/prospero-strip --strip-debug -o dist/$(notdir $(ELF)) $(ELF)
 	$(PS5_PAYLOAD_SDK)/bin/prospero-strip --strip-debug -o dist/$(notdir $(TEST_ELF)) $(TEST_ELF)
 	cd dist && sha256sum *.elf > SHA256SUMS && cat SHA256SUMS
@@ -77,7 +77,7 @@ deploy-test: $(TEST_ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(TEST_ELF)
 
 clean:
-	rm -rf $(OUT) dist
+	rm -rf $(OUT)
 
 distclean: clean
 	rm -rf deps/ps5
