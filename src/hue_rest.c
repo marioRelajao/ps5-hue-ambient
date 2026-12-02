@@ -2,11 +2,9 @@
 #include "log.h"
 #include "tls_common.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -26,46 +24,6 @@ static int write_all(mbedtls_ssl_context *ssl, const char *data, size_t len)
         len -= (size_t)rc;
     }
     return 0;
-}
-
-/* "Transfer-Encoding: chunked" among the headers in [resp, end). */
-static int header_is_chunked(const char *resp, const char *end)
-{
-    static const char name[] = "transfer-encoding:";
-    for (const char *line = resp; line && line < end; ) {
-        size_t i = 0;
-        while (name[i] && line + i < end && tolower((unsigned char)line[i]) == name[i]) i++;
-        if (!name[i]) {
-            for (const char *v = line + i; v + 7 <= end && *v != '\r'; v++)
-                if (!strncasecmp(v, "chunked", 7)) return 1;
-            return 0;
-        }
-        line = strstr(line, "\r\n");
-        if (line) line += 2;
-    }
-    return 0;
-}
-
-/* Decodes an HTTP/1.1 chunked body in place (it only shrinks). */
-static void dechunk(char *p)
-{
-    char *out = p;
-    for (;;) {
-        char *end;
-        unsigned long size = strtoul(p, &end, 16);
-        if (end == p) break;
-        char *data = strstr(end, "\r\n");   /* skips chunk extensions too */
-        if (!data || size == 0) break;
-        data += 2;
-        size_t avail = strlen(data);
-        if (size > avail) size = avail;    /* truncated read: keep what arrived */
-        memmove(out, data, size);
-        out += size;
-        p = data + size;
-        if (p[0] == '\r' && p[1] == '\n') p += 2;
-        else break;
-    }
-    *out = 0;
 }
 
 static int check_pin(const ha_config *cfg, mbedtls_ssl_context *ssl, uint8_t *cert_out,
@@ -198,9 +156,8 @@ int hue_rest_ex(const ha_config *cfg, const char *method, const char *path, cons
     }
     status = code;
     if (body && body_cap) {
-        char *hdr_end = strstr(resp, "\r\n\r\n");
-        char *start = hdr_end ? hdr_end + 4 : resp + len;
-        if (hdr_end && header_is_chunked(resp, hdr_end)) dechunk(start);
+        const char *start = strstr(resp, "\r\n\r\n");
+        start = start ? start + 4 : "";
         snprintf(body, body_cap, "%s", start);
     }
 

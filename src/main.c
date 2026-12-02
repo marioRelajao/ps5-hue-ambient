@@ -28,7 +28,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define HA_VERSION "0.2.1"
+#define HA_VERSION "0.2.0"
 
 #ifdef HA_PS5
 int sceKernelSetProcessName(const char *name) __attribute__((weak));

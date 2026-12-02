@@ -13,18 +13,19 @@ PS5 encoder ──IDR pictures──▶ H.264 decode ──▶ colour per light 
                      Hue bridge ◀── HueStream v2 over DTLS-PSK, 50 packets/s
 ```
 
-> **Status: working on firmware 13.40, early days.** Version 0.2.1 has run
-> end to end on a PS5 on firmware 13.40 with a real Hue bridge (8 lights):
-> on-console setup, screen capture and streaming. Capture reuses
-> [Glint](https://github.com/MiladRTX/Glint)'s encoder backend unchanged,
-> which its author has tested on 13.60 and a user on 12.40. Other firmware is
-> untested. Reports welcome, with both log files attached.
+> **Status: experimental.** The Hue side (DTLS streaming from the console to
+> a real bridge) has been confirmed on a PS5 on firmware 13.40 with the test
+> payload. **Screen capture has not been confirmed on real hardware yet.** It
+> reuses [Glint](https://github.com/MiladRTX/Glint)'s encoder backend
+> unchanged, which its author has tested on firmware 13.60 and a user on
+> 12.40. Everything else is tested end to end on Linux (see
+> [What has been tested](#what-has-been-tested)). Reports welcome.
 
 ## Quick start
 
 1. **Hue app:** create an entertainment area (Settings → Entertainment areas →
    add a TV area) and place the lights where they really are around the TV.
-2. **PS5:** run your jailbreak, then load `HueAmbient-0.2.1-ps5.elf` from the
+2. **PS5:** run your jailbreak, then load `HueAmbient-0.2.0-ps5.elf` from the
    **home screen**, before starting a game (see [Loading the payload](#loading-the-payload)).
 3. **First time only:** notifications tell you what's happening:
    *looking for your Hue bridge* → *found the Hue bridge at 192.168.1.50* →
@@ -38,15 +39,9 @@ them against `SHA256SUMS` there.
 
 ### What the first run does
 
-- **Finds the bridge** by scanning the PS5's own network for a device that
-  answers like a Hue bridge, nearest addresses first, stopping as soon as it
-  finds it. No internet connection is needed. If it can't find it (some mesh
-  networks are slow to answer), put one line in
-  `/data/hue-ambient/config.ini` and load the payload again:
-  ```
-  bridge_ip = 192.168.68.60
-  ```
-  The bridge's IP is in the Hue app (Settings → Bridges → ⓘ).
+- **Finds the bridge** by scanning the PS5's own network (up to 1022
+  addresses, a few seconds) for a device that answers like a Hue bridge.
+  No internet connection is needed.
 - **Pairs** like any Hue app: the bridge only hands out keys after its link
   button is pressed.
 - **Remembers the bridge's certificate** (trust on first use). If the router
@@ -68,12 +63,12 @@ An ELF runs until the console is switched off, so it is loaded after every
 reboot. Any of these works:
 
 - **Payload Manager**, with autoload: put the ELF at
-  `/data/pldmgr/payloads/local/hueambient/HueAmbient-0.2.1-ps5.elf`.
+  `/data/pldmgr/payloads/local/hueambient/HueAmbient-0.2.0-ps5.elf`.
 - **From Windows** (no install needed):
   ```powershell
-  powershell -ExecutionPolicy Bypass -File tools\send-elf.ps1 -Ps5 <ps5-ip> -Elf HueAmbient-0.2.1-ps5.elf
+  powershell -ExecutionPolicy Bypass -File tools\send-elf.ps1 -Ps5 <ps5-ip> -Elf HueAmbient-0.2.0-ps5.elf
   ```
-- **From Linux/macOS:** `nc -q0 <ps5-ip> 9021 < HueAmbient-0.2.1-ps5.elf`
+- **From Linux/macOS:** `nc -q0 <ps5-ip> 9021 < HueAmbient-0.2.0-ps5.elf`
 
 `HueAmbient-test-ps5.elf` is the same program with a made-up picture (slowly
 cycling colours) instead of screen capture. It is a quick way to check the
@@ -118,7 +113,7 @@ curl --ftp-create-dirs -T config.ini ftp://<ps5-ip>:2121/data/hue-ambient/config
 ```sh
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 make deps      # once: mbedTLS and FFmpeg for the console (about 1 minute)
-make           # build/HueAmbient-0.2.1-ps5.elf and build/HueAmbient-test-ps5.elf
+make           # build/HueAmbient-0.2.0-ps5.elf and build/HueAmbient-test-ps5.elf
 make dist      # dist/: both ELFs without debug info, plus SHA256SUMS (release assets)
 make deploy PS5_HOST=<ps5-ip>        # send to the ELF loader on :9021
 ```
@@ -137,7 +132,6 @@ payload keeps your lines when it updates the bridge ones).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `bridge_ip` | found by scanning | The bridge's address, to skip the scan |
 | `area` | first TV area | Name (or id) of the entertainment area to use |
 | `brightness` | 1.0 | Overall scale, 0..1 |
 | `min_brightness` | 0.0 | Floor so dark scenes keep a glow |
@@ -205,14 +199,10 @@ built from the same mbedTLS in `tests/mock_dtls_bridge.c`):
    During rediscovery, the device with the wrong certificate is skipped.
 7. A wrong client key fails the DTLS handshake, and the area is stopped again.
 8. **On-console setup from nothing:** with no bridge lines in config.ini, the
-   payload scans the network, logs and skips a router-like device that
-   answers HTTPS but isn't a bridge, reads replies sent in chunks
-   (`Transfer-Encoding: chunked`), finds the bridge, waits for the link button,
+   payload scans the network, finds the bridge, waits for the link button,
    pairs, picks the area, saves the keys and the certificate pin (equal to
    openssl's SHA-256), keeps the user's own lines, and streams.
-9. **Bridge IP given by hand:** no scan; the address is checked and its
-   certificate pinned before pairing.
-10. **Bridge on a new IP with an impostor on the network:** a device with the
+9. **Bridge on a new IP with an impostor on the network:** a device with the
    same bridge id but another certificate is skipped, the real bridge is
    found at its new address, the address is saved and streaming resumes.
 
@@ -220,16 +210,9 @@ The whole suite also ran clean with the payload built under AddressSanitizer
 and UBSan (leak checking on), and the JSON reader survived every truncation
 and 200,000 randomly corrupted inputs under the same sanitizers.
 
-**On real hardware (PS5, firmware 13.40, Hue bridge with 8 lights in the
-entertainment area, mesh Wi-Fi network on a /22):**
-
-- Setup on the console found the bridge in 1.8 s (skipping the router, which
-  also answers on port 443), paired after the link button press, and picked
-  the area.
-- Capture: 1920×1080 at 60 Hz, 12 IDR pictures a second decoded with none
-  dropped over more than a minute; 8–16 ms per decode (FFmpeg built without
-  its x86 assembly), about 18% of one CPU core.
-- Streaming: 50 packets a second over DTLS to the bridge.
+**On real hardware:** version 0.1.0's test payload streamed to a real Hue
+bridge from a PS5 on firmware 13.40 (pairing done from a PC). **Not yet
+tested on hardware:** screen capture, and the on-console setup of 0.2.0.
 
 ## Layout
 

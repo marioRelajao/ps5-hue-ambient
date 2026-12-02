@@ -17,9 +17,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define SCAN_BATCH       64
-#define SCAN_WAIT_MS     1500
+#define SCAN_BATCH       48
+#define SCAN_WAIT_MS     800
 #define PROBE_TIMEOUT_MS 3000
+#define MAX_HOSTS        1022    /* at most a /22 */
 
 int ha_stop_requested(void)
 {
@@ -77,50 +78,65 @@ static int local_network(uint32_t *self, int *prefix)
     return found ? 0 : -1;
 }
 
-/* Which of hosts[0..n) have the TCP port open; flags in is_open[]. */
-static void scan_batch(const uint32_t *hosts, int n, uint16_t port, int *is_open)
+/* Hosts in [base, base + count) with the TCP port open, in address order. */
+static int scan_port(uint32_t base, int count, uint32_t skip, uint16_t port,
+                     uint32_t *open_hosts, int max_open)
 {
-    int fds[SCAN_BATCH];
-    struct pollfd pfd[SCAN_BATCH];
-    for (int k = 0; k < n; k++) {
-        is_open[k] = 0;
-        fds[k] = -1;
-        pfd[k].fd = -1;
-        pfd[k].events = POLLOUT;
-        pfd[k].revents = 0;
-        int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (fd < 0) continue;
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-        struct sockaddr_in sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(port);
-        sa.sin_addr.s_addr = htonl(hosts[k]);
-        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 && errno != EINPROGRESS) {
-            close(fd);
-            continue;
+    int nopen = 0;
+    for (int start = 0; start < count && nopen < max_open; start += SCAN_BATCH) {
+        int fds[SCAN_BATCH];
+        uint32_t addr[SCAN_BATCH];
+        struct pollfd pfd[SCAN_BATCH];
+        int n = 0;
+        for (int i = start; i < count && i < start + SCAN_BATCH; i++) {
+            uint32_t host = base + (uint32_t)i;
+            if (host == skip) continue;
+            int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (fd < 0) break;
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            sa.sin_addr.s_addr = htonl(host);
+            int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+            if (rc != 0 && errno != EINPROGRESS) {
+                close(fd);
+                continue;
+            }
+            fds[n] = fd;
+            addr[n] = host;
+            pfd[n].fd = fd;
+            pfd[n].events = POLLOUT;
+            pfd[n].revents = 0;
+            n++;
         }
-        fds[k] = fd;
-        pfd[k].fd = fd;
-    }
-    uint64_t deadline = ha_now_ms() + SCAN_WAIT_MS;
-    for (;;) {
-        int pending = 0;
-        for (int k = 0; k < n; k++) pending += pfd[k].fd >= 0;
-        int64_t left = (int64_t)deadline - (int64_t)ha_now_ms();
-        if (!pending || left <= 0) break;
-        if (poll(pfd, (unsigned)n, (int)left) <= 0) break;
+        int done[SCAN_BATCH] = { 0 };
+        int is_open[SCAN_BATCH] = { 0 };
+        uint64_t deadline = ha_now_ms() + SCAN_WAIT_MS;
+        int pending = n;
+        while (pending > 0) {
+            int64_t left = (int64_t)deadline - (int64_t)ha_now_ms();
+            if (left <= 0) break;
+            if (poll(pfd, (unsigned)n, (int)left) <= 0) break;
+            for (int k = 0; k < n; k++) {
+                if (done[k] || !pfd[k].revents) continue;
+                int soerr = 0;
+                socklen_t sl = sizeof(soerr);
+                getsockopt(fds[k], SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                is_open[k] = soerr == 0 && (pfd[k].revents & POLLOUT);
+                done[k] = 1;
+                pfd[k].fd = -1;  /* poll ignores it from now on */
+                pending--;
+            }
+        }
         for (int k = 0; k < n; k++) {
-            if (pfd[k].fd < 0 || !pfd[k].revents) continue;
-            int soerr = 0;
-            socklen_t sl = sizeof(soerr);
-            getsockopt(fds[k], SOL_SOCKET, SO_ERROR, &soerr, &sl);
-            is_open[k] = soerr == 0 && (pfd[k].revents & POLLOUT);
-            pfd[k].fd = -1;  /* poll ignores it from now on */
+            if (is_open[k] && nopen < max_open) open_hosts[nopen++] = addr[k];
+            close(fds[k]);
         }
     }
-    for (int k = 0; k < n; k++)
-        if (fds[k] >= 0) close(fds[k]);
+    /* Batches finish in order, and hosts within one were added in order. */
+    return nopen;
 }
 
 static void ip_text(uint32_t host, char *out, size_t len)
@@ -131,45 +147,9 @@ static void ip_text(uint32_t host, char *out, size_t len)
 }
 
 /*
- * Asks ip whether it is a Hue bridge (GET /api/0/config, no key needed).
- * 1 = bridge (id and pin filled), 0 = something else (why filled).
- */
-static int probe_bridge(const ha_config *cfg, const char *ip, char *id_out, size_t id_len,
-                        uint8_t pin_out[32], char *why, size_t why_len)
-{
-    ha_config probe = *cfg;
-    snprintf(probe.bridge_ip, sizeof(probe.bridge_ip), "%s", ip);
-    probe.have_cert_pin = 0;
-    probe.app_key[0] = 0;
-    char body[4096], err[256];
-    int status = hue_rest_ex(&probe, "GET", "/api/0/config", NULL, body, sizeof(body), pin_out,
-                             PROBE_TIMEOUT_MS, err, sizeof(err));
-    if (status < 0) {
-        snprintf(why, why_len, "%.190s", err);
-        return 0;
-    }
-    if (status != 200) {
-        snprintf(why, why_len, "HTTP %d on /api/0/config", status);
-        return 0;
-    }
-    jval *j = json_parse(body);
-    const char *id = json_str(json_get(j, "bridgeid"), NULL);
-    if (!id) {
-        snprintf(why, why_len, "no bridge id in its answer: %.60s", body);
-        json_free(j);
-        return 0;
-    }
-    snprintf(id_out, id_len, "%s", id);
-    json_free(j);
-    return 1;
-}
-
-/*
- * Looks for the Hue bridge on the network. With want_pin, only the bridge
- * with that certificate counts; with want_id (and no pin), only that bridge
- * id. The console's own /24 is tried first, and every device that answers
- * is asked straight away, so the scan stops as soon as the bridge is found.
- * 0 found (ip, id, pin filled), -1 not (where/summary filled).
+ * Scans the network for Hue bridges. With want_pin, only the bridge with that
+ * certificate counts; with want_id (and no pin), only that bridge id.
+ * On success fills ip, id and pin. 0 found, -1 not found.
  */
 static int discover(const ha_config *cfg, const uint8_t *want_pin, const char *want_id,
                     char *ip_out, size_t ip_len, char *id_out, size_t id_len, uint8_t pin_out[32],
@@ -191,69 +171,54 @@ static int discover(const ha_config *cfg, const uint8_t *want_pin, const char *w
         if (prefix < 22) prefix = 24;
         base = self & (0xFFFFFFFFu << (32 - prefix));
     }
-    int span = (int)(1u << (32 - prefix));
-    char base_text[32], self_text[32] = "";
+    int count = (int)(1u << (32 - prefix));
+    if (count > MAX_HOSTS + 2) count = MAX_HOSTS + 2;
+    char base_text[32];
     ip_text(base, base_text, sizeof(base_text));
-    if (self) ip_text(self, self_text, sizeof(self_text));
-
-    /* Host order: the console's own /24 first, then the rest of the range. */
-    uint32_t *hosts = malloc(sizeof(uint32_t) * (size_t)span);
-    if (!hosts) return -1;
-    int count = 0;
-    uint32_t near = self ? (self & 0xFFFFFF00u) : base;
-    uint32_t last = base + (uint32_t)span - 1;  /* broadcast */
-    for (int pass = 0; pass < 2; pass++) {
-        for (uint32_t h = base + 1; h < last; h++) {
-            int in_near = (h & 0xFFFFFF00u) == near;
-            if (in_near != (pass == 0) || h == self) continue;
-            hosts[count++] = h;
-        }
-    }
     snprintf(where, where_len, "%s/%d", base_text, prefix);
-    ha_log("discovery: PS5 at %s, scanning %s (%d addresses) for port %u",
-           self_text[0] ? self_text : "?", where, count, cfg->rest_port);
+    ha_log("discovery: scanning %s for port %u", where, cfg->rest_port);
 
+    uint32_t *open_hosts = malloc(sizeof(uint32_t) * 64);
+    if (!open_hosts) return -1;
     uint64_t t0 = ha_now_ms();
-    int answered = 0, found = 0;
-    for (int startk = 0; startk < count && !found; startk += SCAN_BATCH) {
-        int n = count - startk < SCAN_BATCH ? count - startk : SCAN_BATCH;
-        int is_open[SCAN_BATCH];
-        scan_batch(hosts + startk, n, cfg->rest_port, is_open);
-        for (int k = 0; k < n && !found; k++) {
-            if (!is_open[k]) continue;
-            answered++;
-            char ip[64], id[32], why[200];
-            uint8_t pin[32];
-            ip_text(hosts[startk + k], ip, sizeof(ip));
-            if (!probe_bridge(cfg, ip, id, sizeof(id), pin, why, sizeof(why))) {
-                ha_log("discovery: %s answers on port %u but is not a Hue bridge (%s)", ip,
-                       cfg->rest_port, why);
-                continue;
-            }
-            int match = 1;
-            if (want_pin) match = memcmp(pin, want_pin, 32) == 0;
-            else if (want_id && *want_id) match = strcasecmp(id, want_id) == 0;
-            ha_log("discovery: Hue bridge %s at %s%s", id, ip,
-                   match ? "" : (want_pin ? " (different certificate: not ours, skipped)"
-                                          : " (different bridge id, skipped)"));
-            if (match) {
-                snprintf(ip_out, ip_len, "%s", ip);
-                snprintf(id_out, id_len, "%s", id);
-                memcpy(pin_out, pin, 32);
-                found = 1;
-            }
+    /* Skip the network and broadcast addresses. */
+    int nopen = scan_port(base + 1, count - 2, self, cfg->rest_port, open_hosts, 64);
+    ha_log("discovery: %d host(s) with port %u open (%llu ms)", nopen, cfg->rest_port,
+           (unsigned long long)(ha_now_ms() - t0));
+
+    int found = -1;
+    for (int i = 0; i < nopen && found < 0; i++) {
+        ha_config probe = *cfg;
+        ip_text(open_hosts[i], probe.bridge_ip, sizeof(probe.bridge_ip));
+        probe.have_cert_pin = 0;
+        probe.app_key[0] = 0;
+        char body[4096], err[256];
+        uint8_t pin[32];
+        int status = hue_rest_ex(&probe, "GET", "/api/0/config", NULL, body, sizeof(body), pin,
+                                 PROBE_TIMEOUT_MS, err, sizeof(err));
+        if (status != 200) continue;
+        jval *j = json_parse(body);
+        const char *id = json_str(json_get(j, "bridgeid"), NULL);
+        if (!id) {
+            json_free(j);
+            continue;
         }
+        int match = 1;
+        if (want_pin) match = memcmp(pin, want_pin, 32) == 0;
+        else if (want_id && *want_id) match = strcasecmp(id, want_id) == 0;
+        ha_log("discovery: Hue bridge %s at %s%s", id, probe.bridge_ip,
+               match ? "" : (want_pin ? " (different certificate: not ours, skipped)"
+                                      : " (different bridge id, skipped)"));
+        if (match) {
+            snprintf(ip_out, ip_len, "%s", probe.bridge_ip);
+            snprintf(id_out, id_len, "%s", id);
+            memcpy(pin_out, pin, 32);
+            found = i;
+        }
+        json_free(j);
     }
-    ha_log("discovery: %s after %llu ms, %d device(s) answered on port %u",
-           found ? "found" : "nothing found", (unsigned long long)(ha_now_ms() - t0), answered,
-           cfg->rest_port);
-    free(hosts);
-    if (!found) {
-        size_t used = strlen(where);
-        snprintf(where + used, where_len - used, " (%d device%s answered, none was a Hue bridge)",
-                 answered, answered == 1 ? "" : "s");
-    }
-    return found ? 0 : -1;
+    free(open_hosts);
+    return found >= 0 ? 0 : -1;
 }
 
 /* ---------------------------------------------------------------- pairing */
@@ -463,26 +428,7 @@ int setup_bridge(ha_config *cfg, const char *config_path)
     int changed = 0;
 
     for (int attempt = 0; attempt < 6; attempt++) {
-        /* 1a. An address given by hand (bridge_ip = ... in config.ini) but
-         *     never checked: make sure it is a bridge and remember its
-         *     certificate before trusting it with pairing. */
-        if (cfg->bridge_ip[0] && !cfg->have_cert_pin) {
-            char id[32], why[200];
-            uint8_t pin[32];
-            if (probe_bridge(cfg, cfg->bridge_ip, id, sizeof(id), pin, why, sizeof(why))) {
-                snprintf(cfg->bridge_id, sizeof(cfg->bridge_id), "%s", id);
-                memcpy(cfg->cert_sha256, pin, 32);
-                cfg->have_cert_pin = 1;
-                ha_notify("Hue Ambient: found the Hue bridge at %s.", cfg->bridge_ip);
-                changed = 1;
-            } else {
-                ha_notify("Hue Ambient: %s doesn't answer like a Hue bridge (%.80s). Searching "
-                          "the network instead.", cfg->bridge_ip, why);
-                cfg->bridge_ip[0] = 0;
-            }
-        }
-
-        /* 1b. Where is the bridge? */
+        /* 1. Where is the bridge? */
         if (!cfg->bridge_ip[0]) {
             char ip[64], id[32], where[64];
             uint8_t pin[32];
@@ -490,8 +436,8 @@ int setup_bridge(ha_config *cfg, const char *config_path)
             const uint8_t *want_pin = cfg->have_cert_pin ? cfg->cert_sha256 : NULL;
             if (discover(cfg, want_pin, cfg->bridge_id, ip, sizeof(ip), id, sizeof(id), pin,
                          where, sizeof(where)) != 0) {
-                ha_notify("Hue Ambient: no Hue bridge found on %s. If you know its IP, put "
-                          "bridge_ip = <ip> in %s/config.ini.", where, HA_DATA_DIR);
+                ha_notify("Hue Ambient: no Hue bridge found on %s. Is the PS5 on the same "
+                          "network as the bridge?", where);
                 return -1;
             }
             snprintf(cfg->bridge_ip, sizeof(cfg->bridge_ip), "%s", ip);

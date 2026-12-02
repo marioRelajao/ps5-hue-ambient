@@ -1,19 +1,5 @@
 # Changelog
 
-## 0.2.1
-
-Confirmed working end to end on a PS5 on firmware 13.40 with a real Hue
-bridge: on-console setup, screen capture and streaming.
-
-- Fix: on-console setup could not find or pair with the bridge if its replies
-  arrive in chunks (`Transfer-Encoding: chunked`); the HTTP client now
-  decodes them.
-- Discovery tries the PS5's own /24 first, checks each device as soon as it
-  answers, stops at the first bridge, waits longer for slow (mesh) networks,
-  and logs why each device that answered isn't a bridge.
-- `bridge_ip = <ip>` in config.ini skips the scan; the address is still
-  checked and its certificate pinned before pairing.
-
 ## 0.2.0
 
 No PC needed for setup anymore.

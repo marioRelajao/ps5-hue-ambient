@@ -24,8 +24,6 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--bridge-id", default="001788FFFE0A1B2C")
-ap.add_argument("--chunked", action="store_true", help="send bodies with Transfer-Encoding: chunked")
-ap.add_argument("--not-bridge", action="store_true", help="act like a router's admin page: 404 everywhere")
 ap.add_argument("--cert", required=True)
 ap.add_argument("--key", required=True)
 ap.add_argument("--app-key", required=True)
@@ -67,25 +65,10 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        if opts.chunked:
-            self.send_header("Transfer-Encoding", "chunked")
-        else:
-            self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        if opts.chunked:
-            # Uneven pieces, one with a chunk extension, as real servers may send.
-            out, i, sizes = b"", 0, [7, 64, 1, 300]
-            while i < len(body):
-                n = sizes[(i // 7) % len(sizes)]
-                piece = body[i:i + n]
-                ext = b";x=1" if i == 0 else b""
-                out += b"%x" % len(piece) + ext + b"\r\n" + piece + b"\r\n"
-                i += n
-            out += b"0\r\n\r\n"
-            self.wfile.write(out)
-        else:
-            self.wfile.write(body)
+        self.wfile.write(body)
         log(f"{self.command} {self.path} {status}{' ' + note if note else ''}")
 
     def body(self):
@@ -98,19 +81,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(403, {"errors": [{"description": "unauthorized user"}]})
         return False
 
-    def not_bridge(self):
-        body = b"<html><body>Router login</body></html>"
-        self.send_response(404)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
-        log(f"{self.command} {self.path} 404 not-a-bridge")
-
     def do_GET(self):
-        if opts.not_bridge:
-            return self.not_bridge()
         if self.path == "/api/0/config":
             return self.reply(200, {"bridgeid": opts.bridge_id, "name": "Mock", "apiversion": "1.70.0"})
         if self.path == "/clip/v2/resource/entertainment_configuration":
@@ -125,8 +96,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global pair_attempts
-        if opts.not_bridge:
-            return self.not_bridge()
         if self.path == "/test/takeover":
             # Test hook: another app took the area over.
             AREA["status"] = "inactive"
